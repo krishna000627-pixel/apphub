@@ -76,6 +76,7 @@ class HubVM(app: Application) : AndroidViewModel(app) {
     var loginBusy by mutableStateOf(false)                   // feature 1: "Finishing login…" is showing
     var openRoute by mutableStateOf<String?>(null)           // feature 3: screen to open after a notification tap
     var pendingBackup by mutableStateOf<Backup.Data?>(null)  // feature 2: a backup file waiting for the import confirmation
+    var pendingEncBackup by mutableStateOf<String?>(null)    // v93: encrypted backup text waiting for passphrase
 
     var zipPack by mutableStateOf<Zipper.Pack?>(null)
     var deploying by mutableStateOf(false)
@@ -225,8 +226,10 @@ class HubVM(app: Application) : AndroidViewModel(app) {
         if (renderServices.toList() != list) { renderServices.clear(); renderServices.addAll(list) }
     }
 
-    // ---- v42: environment variables on Vercel (names only; a value is sent once and never kept here) ----
+    // ---- v42/v93: unified variables & secrets across GitHub Actions, Vercel, and Render ----
+    data class HubVar(val target: String, val key: String, val value: String = "", val meta: String = "", val id: String = "")
     val envVars = mutableStateListOf<Vercel.Env>()
+    val hubVars = mutableStateListOf<HubVar>()
     var envMsg by mutableStateOf("")
     var envBusy by mutableStateOf(false)
     // ---- v42: secrets found in a zip about to be pushed (the Deploy screen asks) ----
@@ -821,6 +824,129 @@ class HubVM(app: Application) : AndroidViewModel(app) {
         if (err.isNotBlank()) { envMsg = "Vercel: $err"; return@launch }
         toast("${e.key} deleted")
         loadEnv(p)
+    }
+
+    /** v93: available variable targets for a project based on connected hosts. */
+    fun varTargetsFor(p: Project): List<String> = buildList {
+        if (p.repo.contains("/")) { add("secret"); add("var") }
+        if (isVercel(p)) add("vercel")
+        if (renderFor(p) != null && prefs.renderKey.isNotBlank()) add("render")
+    }
+
+    /** v93: loads variables/secrets for the selected target (secret | var | vercel | render). */
+    fun loadVars(p: Project, target: String) = viewModelScope.launch {
+        envBusy = true; envMsg = ""; hubVars.clear()
+        try {
+            when (target) {
+                "secret" -> {
+                    val list = gh.secretNames(p.repo)
+                    if (list == null) envMsg = "Could not read GitHub secrets"
+                    else list.sorted().forEach { hubVars.add(HubVar("secret", it, meta = "write-only secret")) }
+                }
+                "var" -> {
+                    val list = gh.variableList(p.repo)
+                    if (list == null) envMsg = "Could not read GitHub variables"
+                    else list.sortedBy { it.first }.forEach { (k, v) -> hubVars.add(HubVar("var", k, v, meta = "Actions variable")) }
+                }
+                "vercel" -> {
+                    val vid = prefs.vercelId(p.repo)
+                    if (vid.isBlank()) { envMsg = "Link this project to Vercel first"; return@launch }
+                    val (list, err) = vercel.envList(vid)
+                    if (list == null) envMsg = "Vercel: $err"
+                    else list.forEach { hubVars.add(HubVar("vercel", it.key, meta = it.targets.joinToString(" • ").ifBlank { "encrypted" }, id = it.id)) }
+                }
+                "render" -> {
+                    val sv = renderFor(p)
+                    if (sv == null || prefs.renderKey.isBlank()) { envMsg = "Connect Render with a matching service first"; return@launch }
+                    val (list, err) = render.envList(sv.id)
+                    if (list == null) envMsg = "Render: $err"
+                    else list.sortedBy { it.first }.forEach { (k, v) -> hubVars.add(HubVar("render", k, v, meta = sv.name)) }
+                }
+            }
+        } finally { envBusy = false }
+    }
+
+    /** v93: saves a variable or secret to the chosen target. */
+    fun saveVar(p: Project, target: String, key: String, value: String, onSaved: () -> Unit) = viewModelScope.launch {
+        val k = key.trim()
+        if (!Regex("[A-Za-z_][A-Za-z0-9_]*").matches(k)) { envMsg = "Name: letters, digits and _ only, not starting with a digit"; return@launch }
+        if (value.isEmpty()) { envMsg = "Enter a value"; return@launch }
+        envBusy = true; envMsg = ""
+        val err = when (target) {
+            "secret" -> if (gh.setSecret(p.repo, k, value)) "" else "Could not set GitHub secret"
+            "var" -> gh.setVariable(p.repo, k, value)
+            "vercel" -> {
+                val vid = prefs.vercelId(p.repo)
+                if (vid.isBlank()) "Link this project to Vercel first" else vercel.envSet(vid, k, value)
+            }
+            "render" -> {
+                val sv = renderFor(p)
+                if (sv == null || prefs.renderKey.isBlank()) "Connect Render with a matching service first" else render.setEnv(sv.id, k, value)
+            }
+            else -> "Unknown target"
+        }
+        envBusy = false
+        if (err.isNotBlank()) { envMsg = err; return@launch }
+        onSaved(); toast("$k saved")
+        loadVars(p, target)
+    }
+
+    /** v93: deletes a variable or secret from the chosen target. */
+    fun deleteVar(p: Project, item: HubVar) = viewModelScope.launch {
+        envBusy = true; envMsg = ""
+        val err = when (item.target) {
+            "secret" -> gh.deleteSecret(p.repo, item.key)
+            "var" -> gh.deleteVariable(p.repo, item.key)
+            "vercel" -> {
+                val vid = prefs.vercelId(p.repo)
+                if (vid.isBlank()) "Not linked to Vercel" else vercel.envDelete(vid, item.id)
+            }
+            "render" -> {
+                val sv = renderFor(p)
+                if (sv == null || prefs.renderKey.isBlank()) "No matching Render service" else render.deleteEnv(sv.id, item.key)
+            }
+            else -> "Unknown target"
+        }
+        envBusy = false
+        if (err.isNotBlank()) { envMsg = err; return@launch }
+        toast("${item.key} deleted")
+        loadVars(p, item.target)
+    }
+
+    private fun looksSensitiveVar(key: String): Boolean =
+        Regex("KEY|SECRET|TOKEN|PASS|AUTH|CERT|PRIVATE|SIGN|CREDENTIAL", RegexOption.IGNORE_CASE).containsMatchIn(key)
+
+    /** v93: applies vars.txt entries from a zip to the right target(s) without ever logging values or committing them. */
+    private suspend fun applyPackVars(p: Project, vars: List<Zipper.VarEntry>) {
+        if (vars.isEmpty()) return
+        val vid = prefs.vercelId(p.repo)
+        val rsv = renderFor(p)?.takeIf { prefs.renderKey.isNotBlank() }
+        var okCount = 0
+        for (v in vars) {
+            val targets: List<String> = when (v.target) {
+                "secret", "var", "vercel", "render" -> listOf(v.target)
+                else -> when (p.kind) {
+                    ProjectType.APP -> listOf(if (looksSensitiveVar(v.key)) "secret" else "var")
+                    else -> buildList {
+                        if (vid.isNotBlank()) add("vercel")
+                        if (rsv != null) add("render")
+                        if (isEmpty()) add(if (looksSensitiveVar(v.key)) "secret" else "var")
+                    }
+                }
+            }
+            for (t in targets) {
+                val err = when (t) {
+                    "secret" -> if (gh.setSecret(p.repo, v.key, v.value)) "" else "failed"
+                    "var" -> gh.setVariable(p.repo, v.key, v.value)
+                    "vercel" -> if (vid.isNotBlank()) vercel.envSet(vid, v.key, v.value) else "Vercel not linked"
+                    "render" -> if (rsv != null) render.setEnv(rsv.id, v.key, v.value) else "Render not linked"
+                    else -> "unknown target"
+                }
+                if (err.isBlank()) { okCount++; deployLog += "• var: ${v.key} → $t" }
+                else deployLog += "⚠ var ${v.key} → $t: $err"
+            }
+        }
+        if (okCount > 0) deployLog += "✓ Applied $okCount variable(s) from vars.txt (not committed)"
     }
 
     /**
@@ -1608,6 +1734,7 @@ class HubVM(app: Application) : AndroidViewModel(app) {
             if (res.ok) {
                 (src ?: zipFound[p.id]?.takeIf { it.name == pack.name } ?: zipLatest[p.id]?.takeIf { it.name == pack.name })
                     ?.let { prefs.setZipSeen(p.id, Downloads.key(it)); zipFound.remove(p.id) }
+                if (pack.vars.isNotEmpty()) applyPackVars(p, pack.vars)
                 if (res.committed) {
                     projects.value.firstOrNull { it.id == p.id }?.let { dao.save(it.copy(version = ver)) }
                     prefs.setPushedVer(p.id, ver); pushedV[p.id] = ver
@@ -1905,20 +2032,49 @@ class HubVM(app: Application) : AndroidViewModel(app) {
     }
     fun syncWhatsNewNow(p: Project) = viewModelScope.launch { syncWhatsNew(p) }
 
-    // ---- feature 2: backup ----
-    fun exportBackup(ctx: Context, uri: Uri) = viewModelScope.launch {
+    /** v93: edits a logged what's new entry and updates the matching GitHub Release body if one exists. */
+    fun editWhatsNew(p: Project, ver: String, text: String) = viewModelScope.launch {
+        val clean = text.trim()
+        if (clean.isBlank()) { toast("Release notes cannot be empty"); return@launch }
+        prefs.addWhatsNew(p.repo, ver, clean); whatsNewRev++
+        if (p.kind == ProjectType.APP && p.repo.contains("/")) {
+            val all = (runs[p.id] ?: emptyList()) + (olderRuns[p.id] ?: emptyList())
+            val run = all.firstOrNull { it.ok == true && it.msg.trim().startsWith("$ver:") }
+                ?: gh.runs(p.repo, 40).firstOrNull { it.ok == true && it.msg.trim().startsWith("$ver:") }
+            if (run != null && gh.setReleaseBody(p.repo, "build-${run.number}", clean) == 1) {
+                prefs.markWhatsNewWritten(p.repo, ver); whatsNewRev++
+                toast("Updated release notes on build-${run.number}")
+                return@launch
+            }
+        }
+        toast("Saved release notes locally")
+    }
+
+    // ---- feature 2 / v93: backup (optional AES-256-GCM encryption + Vercel IDs & mute flags) ----
+    fun exportBackup(ctx: Context, uri: Uri, passphrase: String = "") = viewModelScope.launch {
         val list = projects.value
-        val txt = Backup.toJson(list) { prefs.keys(it) }
+        val txt = Backup.toJson(list, { prefs.keys(it) }, { prefs.vercelId(it) }, { prefs.muted(it) }, passphrase)
         val ok = withContext(Dispatchers.IO) {
             runCatching { ctx.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(txt.toByteArray()) } }.isSuccess
         }
-        toast(if (ok) "Backup saved (${list.size} apps)" else "Could not write the backup file")
+        val tag = if (passphrase.isNotBlank()) "encrypted " else ""
+        toast(if (ok) "Saved ${tag}backup (${list.size} apps)" else "Could not write the backup file")
     }
 
     fun readBackup(ctx: Context, uri: Uri) = viewModelScope.launch {
         val txt = withContext(Dispatchers.IO) { runCatching { ctx.contentResolver.openInputStream(uri)!!.use { String(it.readBytes()) } }.getOrNull() }
-        val d = txt?.let { Backup.parse(it) }
+        if (txt == null) { toast("Could not read that file"); return@launch }
+        if (Backup.isEncrypted(txt)) { pendingEncBackup = txt; return@launch }
+        val d = Backup.parse(txt)
         if (d == null || d.apps.isEmpty()) toast("That file is not an App Hub backup") else pendingBackup = d
+    }
+
+    fun unlockBackup(passphrase: String) {
+        val raw = pendingEncBackup ?: return
+        val d = Backup.parse(raw, passphrase)
+        if (d == null || d.apps.isEmpty()) { toast("Wrong passphrase"); return }
+        pendingEncBackup = null
+        pendingBackup = d
     }
 
     /** (apps that already exist and would be overwritten, keystores that would replace stored ones) */
@@ -1930,8 +2086,13 @@ class HubVM(app: Application) : AndroidViewModel(app) {
         var added = 0; var replaced = 0
         d.apps.forEach { a ->
             val m = have.firstOrNull { it.repo.equals(a.repo, true) }
-            if (m != null) { dao.save(m.copy(name = a.name, packageName = a.pkg, version = a.version, stack = a.stack, type = a.kind, liveUrl = a.liveUrl)); replaced++ }
-            else { dao.save(Project(name = a.name, repo = a.repo, packageName = a.pkg, version = a.version, stack = a.stack, type = a.kind, liveUrl = a.liveUrl)); added++ }
+            val savedId = if (m != null) {
+                dao.save(m.copy(name = a.name, packageName = a.pkg, version = a.version, stack = a.stack, type = a.kind, liveUrl = a.liveUrl)); replaced++; m.id
+            } else {
+                added++; dao.save(Project(name = a.name, repo = a.repo, packageName = a.pkg, version = a.version, stack = a.stack, type = a.kind, liveUrl = a.liveUrl))
+            }
+            if (a.vercelId.isNotBlank()) prefs.setVercelId(a.repo, a.vercelId)
+            if (a.muted) prefs.setMuted(savedId, true)
         }
         d.keys.forEach { (repo, v) -> prefs.saveKeys(repo, v) }
         pendingBackup = null

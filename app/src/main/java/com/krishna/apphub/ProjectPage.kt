@@ -421,6 +421,15 @@ private fun statusWord(ok: Boolean?) = when (ok) { true -> "passed"; false -> "f
     KeepFresh(vm, p)
     LaunchedEffect(p.id) { vm.syncWhatsNewNow(p) }   // v87: settle Waiting entries as soon as the page opens
     val log = vm.whatsNewLog(p)
+    var editing by remember { mutableStateOf<WN?>(null) }
+    var draft by remember { mutableStateOf("") }
+    editing?.let { w ->
+        HubDialog("Edit ${w.ver}", { editing = null }, listOf(
+            dPrimary("Save") { vm.editWhatsNew(p, w.ver, draft); editing = null },
+            dCancel { editing = null }), icon = Icons.Default.Edit, tone = Cyan) {
+            OutlinedTextField(draft, { draft = it }, label = { Text("Release notes") }, minLines = 3, maxLines = 8, modifier = Modifier.fillMaxWidth())
+        }
+    }
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         Header("${p.name} what's new", nav)
         LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -434,7 +443,10 @@ private fun statusWord(ok: Boolean?) = when (ok) { true -> "passed"; false -> "f
                     }
                     Spacer(Modifier.height(4.dp))
                     Mono(w.text)
-                    TextButton({ vm.copy(w.text) }) { Text("Copy", fontSize = 12.sp, color = Cyan) }
+                    Row {
+                        TextButton({ vm.copy(w.text) }) { Text("Copy", fontSize = 12.sp, color = Cyan) }
+                        TextButton({ editing = w; draft = w.text }) { Text("Edit", fontSize = 12.sp, color = Green) }
+                    }
                 }
             }
             if (log.isEmpty()) item {

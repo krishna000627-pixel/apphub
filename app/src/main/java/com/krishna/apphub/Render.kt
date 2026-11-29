@@ -63,6 +63,25 @@ class RenderApi(private val prefs: Prefs) {
         } catch (e: Exception) { 0 to (e.message ?: "no network") }
     }
 
+    /** v93: lists environment variables of a Render service (key -> value). */
+    suspend fun envList(id: String, key: String = prefs.renderKey): Pair<List<Pair<String, String>>?, String> {
+        val (c, b) = get("/services/$id/env-vars?limit=100", key)
+        if (c != 200) return null to errorOf(c, b)
+        val a = runCatching { JSONArray(b) }.getOrNull() ?: return null to "Render answered in an unexpected way"
+        val list = (0 until a.length()).mapNotNull { a.optJSONObject(it)?.optJSONObject("envVar") }
+            .map { it.optString("key") to it.optString("value") }.filter { it.first.isNotBlank() }
+        return list to ""
+    }
+
+    /** v93: deletes one environment variable of a Render service. Returns "" or the reason. */
+    suspend fun deleteEnv(id: String, name: String, key: String = prefs.renderKey): String = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder().url("https://api.render.com/v1/services/$id/env-vars/$name")
+                .header("Authorization", "Bearer $key").header("Accept", "application/json").delete().build()
+            http.newCall(req).execute().use { if (it.code in 200..299) "" else errorOf(it.code, it.body?.string().orEmpty()) }
+        } catch (e: Exception) { e.message ?: "no network" }
+    }
+
     /** v55: adds or replaces one environment variable of a service. Returns "" or the reason. */
     suspend fun setEnv(id: String, name: String, value: String, key: String = prefs.renderKey): String = withContext(Dispatchers.IO) {
         try {

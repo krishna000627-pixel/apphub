@@ -3,6 +3,7 @@ package com.krishna.apphub
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.util.zip.ZipInputStream
@@ -10,23 +11,80 @@ import java.util.zip.ZipInputStream
 /** Reads a project zip chosen with the system file picker (no storage permission needed). */
 object Zipper {
     class Entry(val path: String, val bytes: ByteArray)
+    /** v93: one variable parsed from vars.txt / apphub.vars in the zip root (never pushed to git). [target] = auto | secret | var | vercel | render. */
+    class VarEntry(val target: String, val key: String, val value: String)
     /** v42: something that looks like a secret. [wholeFile] = the file itself is the secret (.env, key file), so it can be left out of the push. */
     class Finding(val path: String, val why: String, val wholeFile: Boolean)
-    /** [whatsNew] = text of whatsnew.txt from the zip root (v68). It is read here and never part of [entries], so it is never pushed. */
+    /** [whatsNew] = text of whatsnew.txt from the zip root (v68). [vars] = entries from vars.txt (v93). Neither is ever pushed to GitHub. */
     class Pack(val name: String, val version: String, val entries: List<Entry>, val skipped: Int, val bytes: Long, val findings: List<Finding> = emptyList(), val whatsNew: String = "",
-                val partial: Boolean = false, val deletes: List<String> = emptyList()) {
+                val partial: Boolean = false, val deletes: List<String> = emptyList(), val vars: List<VarEntry> = emptyList()) {
         /** The same zip without these files (used by "Leave out & push"). */
         fun without(paths: Set<String>): Pack {
             val keep = entries.filter { it.path !in paths }
-            return Pack(name, version, keep, skipped + (entries.size - keep.size), keep.sumOf { it.bytes.size.toLong() }, findings.filter { it.path !in paths }, whatsNew, partial, deletes)
+            return Pack(name, version, keep, skipped + (entries.size - keep.size), keep.sumOf { it.bytes.size.toLong() }, findings.filter { it.path !in paths }, whatsNew, partial, deletes, vars)
         }
     }
 
-    private val skipDirs = listOf(".git/", "build/", ".gradle/", "__MACOSX/", ".idea/")
+    private val skipDirs = listOf(".git/", "build/", ".gradle/", "__MACOSX/", ".idea/", ".dart_tool/")
+    private const val MAX_ENTRY_BYTES = 50_000_000
 
-    private fun skip(path: String, size: Int): Boolean =
-        path.isBlank() || path.contains("../") || skipDirs.any { path.startsWith(it) } || path.endsWith(".jks") ||
-            path.endsWith(".DS_Store") || path == "keystore.properties" || path == "local.properties" || size > 50_000_000
+    private fun skipPath(path: String): Boolean {
+        if (path.isBlank() || path.contains("../")) return true
+        val norm = path.trimStart('/')
+        if (skipDirs.any { norm.startsWith(it) || norm.contains("/$it") }) return true
+        return norm.endsWith(".jks") || norm.endsWith(".DS_Store") || norm == "keystore.properties" || norm == "local.properties"
+    }
+
+    private fun readBounded(z: ZipInputStream): ByteArray? {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16_384)
+        var total = 0
+        while (true) {
+            val n = z.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > MAX_ENTRY_BYTES) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    /** v93: parses vars.txt / apphub.vars. Supports [secret]/[var]/[vercel]/[render] headers, target:KEY=VAL prefixes, or plain KEY=VAL (target=auto). */
+    fun parseVars(text: String): List<VarEntry> {
+        val out = ArrayList<VarEntry>()
+        var section = "auto"
+        val validTargets = setOf("auto", "secret", "var", "vercel", "render")
+        val keyRx = Regex("[A-Za-z_][A-Za-z0-9_]*")
+        for (rawLine in text.lines()) {
+            val line = rawLine.trim()
+            if (line.isBlank() || line.startsWith("#")) continue
+            if (line.startsWith("[") && line.endsWith("]")) {
+                val sec = line.substring(1, line.length - 1).trim().lowercase()
+                section = if (sec in validTargets) sec else "auto"
+                continue
+            }
+            val eq = line.indexOf('=')
+            if (eq <= 0) continue
+            val lhs = line.substring(0, eq).trim()
+            var value = line.substring(eq + 1).trim()
+            if (value.length >= 2 && ((value.startsWith("\"") && value.endsWith("\"")) || (value.startsWith("'") && value.endsWith("'")))) {
+                value = value.substring(1, value.length - 1)
+            }
+            val colon = lhs.indexOf(':')
+            val target: String
+            val key: String
+            if (colon > 0) {
+                val t = lhs.substring(0, colon).trim().lowercase()
+                target = if (t in validTargets) t else section
+                key = lhs.substring(colon + 1).trim()
+            } else {
+                target = section
+                key = lhs
+            }
+            if (keyRx.matches(key) && value.isNotEmpty()) out.add(VarEntry(target, key, value))
+        }
+        return out
+    }
 
     fun read(ctx: Context, uri: Uri): Pack? {
         val name = ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
@@ -41,24 +99,36 @@ object Zipper {
 
     private fun parse(name: String, ins: InputStream): Pack? {
         val raw = ArrayList<Pair<String, ByteArray>>()
+        var skipped = 0
         ZipInputStream(ins).use { z ->
             var e = z.nextEntry
             while (e != null) {
-                if (!e.isDirectory) raw.add(e.name.replace('\\', '/') to z.readBytes())
+                if (!e.isDirectory) {
+                    val p0 = e.name.replace('\\', '/')
+                    // v93: filter obvious junk folders and oversized entries BEFORE loading bytes into RAM
+                    val maybeInner = if (p0.contains('/')) p0.substringAfter('/') else p0
+                    if (skipPath(p0) || skipPath(maybeInner) || (e.size > MAX_ENTRY_BYTES)) {
+                        skipped++
+                    } else {
+                        val bytes = readBounded(z)
+                        if (bytes == null) skipped++ else raw.add(p0 to bytes)
+                    }
+                }
                 e = z.nextEntry
             }
         }
         if (raw.isEmpty()) return null
         val tops = raw.map { it.first.substringBefore('/', "") }.toSet()
         val strip = tops.size == 1 && raw.all { it.first.contains('/') }
-        var skipped = 0
         val out = ArrayList<Entry>()
         var whats = ""
         var partial = false
         val deletes = ArrayList<String>()
+        val vars = ArrayList<VarEntry>()
         for ((p0, bytes) in raw) {
             val path = if (strip) p0.substringAfter('/') else p0
             if (path.equals("whatsnew.txt", true) || path.equals("whatsnew.md", true)) { whats = String(bytes, Charsets.UTF_8).trim().take(4000); continue }   // v68: read, never pushed
+            if (path.equals("vars.txt", true) || path.equals("apphub.vars", true)) { vars.addAll(parseVars(String(bytes, Charsets.UTF_8))); continue }         // v93: read, applied to target after push, never pushed to git
             if (path.equals("partial.txt", true)) {   // v74: "this zip holds only changed files"; read, checked, never pushed
                 partial = true
                 String(bytes, Charsets.UTF_8).lines().map { it.trim() }.filter { it.startsWith("delete:", true) }
@@ -66,25 +136,36 @@ object Zipper {
                     .filter { it.isNotBlank() && !it.contains("..") }.forEach { deletes.add(it) }
                 continue
             }
-            if (skip(path, bytes.size)) { skipped++; continue }
+            if (skipPath(path)) { skipped++; continue }
             out.add(Entry(path, bytes))
         }
-        return Pack(name, versionOf(name), out, skipped, out.sumOf { it.bytes.size.toLong() }, SecretScan.scan(out), whats, partial, deletes.distinct())
+        return Pack(name, versionOf(name), out, skipped, out.sumOf { it.bytes.size.toLong() }, SecretScan.scan(out), whats, partial, deletes.distinct(), vars)
     }
 }
 
 /** v74: partial zips. A zip with partial.txt at its root holds only the changed files; its "delete: path" lines are the only deletes. */
 object PartialCheck {
-    private val protectedNames = setOf("app/build.gradle.kts", "app/build.gradle", "build.gradle.kts", "build.gradle", "settings.gradle.kts", "settings.gradle")
+    private val protectedNames = setOf(
+        "app/build.gradle.kts", "app/build.gradle",
+        "android/app/build.gradle.kts", "android/app/build.gradle",
+        "build.gradle.kts", "build.gradle", "settings.gradle.kts", "settings.gradle",
+        "pubspec.yaml", "app.json"
+    )
+    private val appVersionFiles = setOf(
+        "app/build.gradle.kts", "app/build.gradle",
+        "android/app/build.gradle.kts", "android/app/build.gradle",
+        "pubspec.yaml", "app.json"
+    )
     fun isProtected(path: String) = path.startsWith(".github/") || path.startsWith(".git/") || path in protectedNames
 
     /** Problems found in the zip itself, before anything is pushed (the repo-side checks run during the push). */
     fun scan(p: Project, pack: Zipper.Pack): List<Zipper.Finding> {
         val out = ArrayList<Zipper.Finding>()
         if (!pack.partial) return out
-        if (pack.entries.isEmpty() && pack.deletes.isEmpty()) out.add(Zipper.Finding("partial.txt", "partial zip with no files and no delete lines, nothing would change", false))
-        if (p.kind == ProjectType.APP && pack.entries.isNotEmpty() && pack.entries.none { it.path == "app/build.gradle.kts" || it.path == "app/build.gradle" })
-            out.add(Zipper.Finding("app/build.gradle.kts", "missing: a partial zip must carry the file with versionCode / versionName so the version is bumped", false))
+        if (pack.entries.isEmpty() && pack.deletes.isEmpty() && pack.vars.isEmpty())
+            out.add(Zipper.Finding("partial.txt", "partial zip with no files, vars or delete lines, nothing would change", false))
+        if (p.kind == ProjectType.APP && pack.entries.isNotEmpty() && pack.entries.none { it.path in appVersionFiles })
+            out.add(Zipper.Finding("app/build.gradle.kts", "missing: a partial zip must carry the file with versionCode / versionName (app/build.gradle.kts, android/app/build.gradle.kts, pubspec.yaml, or app.json)", false))
         val inZip = pack.entries.map { it.path }.toSet()
         pack.deletes.filter { it in inZip }.take(5).forEach { out.add(Zipper.Finding(it, "listed as delete: and also in the zip, the delete is ignored", false)) }
         pack.deletes.filter { isProtected(it) }.take(5).forEach { out.add(Zipper.Finding(it, "protected, it will not be deleted", false)) }
@@ -143,9 +224,9 @@ class TypeAsk(val p: Project, val pack: Zipper.Pack, val note: String, val src: 
 /** v49: file type checker. Looks at what is about to be pushed: does it fit an App / Website / Server, and is there junk (build outputs, archives, node_modules). */
 object TypeCheck {
     private val junkExt = listOf(".apk", ".aab", ".zip", ".exe", ".dmg", ".iso", ".7z", ".rar")
-    private val androidNames = listOf("androidmanifest.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
+    private val androidNames = listOf("androidmanifest.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "pubspec.yaml", "app.json")
     private val serverNames = listOf("package.json", "requirements.txt", "pyproject.toml", "dockerfile", "go.mod", "pom.xml", "cargo.toml", "gemfile", "composer.json", "vercel.json", "render.yaml")
-    private val appCode = listOf(".kt", ".java", ".gradle", ".kts")
+    private val appCode = listOf(".kt", ".java", ".gradle", ".kts", ".dart")
     private val webCode = listOf(".html", ".css", ".js", ".ts", ".jsx", ".tsx", ".vue", ".svelte")
     private val serverCode = listOf(".js", ".ts", ".py", ".go", ".rs", ".java", ".rb", ".php", ".cs")
 
@@ -155,14 +236,15 @@ object TypeCheck {
         val names = paths.map { it.substringAfterLast('/').lowercase() }
         fun anyExt(list: List<String>) = paths.any { p -> list.any { p.lowercase().endsWith(it) } }
         val android = names.any { it in androidNames }
+        val pureAndroid = names.any { it in listOf("androidmanifest.xml", "build.gradle", "build.gradle.kts") }
         when (kind) {
-            ProjectType.APP -> if (!android && !anyExt(appCode)) out.add(Zipper.Finding("", "No Android files (build.gradle, AndroidManifest.xml, .kt). This project is an App.", false))
+            ProjectType.APP -> if (!android && !anyExt(appCode)) out.add(Zipper.Finding("", "No Android/Flutter/Expo files (build.gradle, pubspec.yaml, app.json, .kt, .dart). This project is an App.", false))
             ProjectType.WEBSITE -> when {
-                android -> out.add(Zipper.Finding("", "Looks like an Android project, not a website.", false))
+                pureAndroid -> out.add(Zipper.Finding("", "Looks like an Android project, not a website.", false))
                 !anyExt(webCode) -> out.add(Zipper.Finding("", "No web files (index.html, .css, .js). This project is a Website.", false))
             }
             ProjectType.SERVER -> when {
-                android -> out.add(Zipper.Finding("", "Looks like an Android project, not a server.", false))
+                pureAndroid -> out.add(Zipper.Finding("", "Looks like an Android project, not a server.", false))
                 names.none { it in serverNames } && !anyExt(serverCode) -> out.add(Zipper.Finding("", "No server files (package.json, .py, Dockerfile). This project is a Server.", false))
             }
         }

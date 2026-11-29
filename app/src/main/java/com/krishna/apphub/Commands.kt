@@ -11,6 +11,18 @@ object Prompts {
     fun whatsNewRule(v: String) = "Also put a file named whatsnew.txt at the top level of the project folder: 3 to 6 short lines, each starting with \"- \", in plain words, " +
         "saying what is new for the user in $v. App Hub reads it for the release notes and never pushes it to GitHub."
 
+    /** v93: how variables/secrets can be delivered in a zip without ever committing them to Git. */
+    fun varsRule(kind: ProjectType): String {
+        val where = when (kind) {
+            ProjectType.APP -> "GitHub Actions Secrets (keys/tokens/passwords) or Variables (non-secret build config)"
+            ProjectType.WEBSITE -> "Vercel / Render env vars (when linked) or GitHub Actions Variables/Secrets"
+            ProjectType.SERVER -> "Render / Vercel env vars (when linked) or GitHub Actions Secrets/Variables"
+        }
+        return " Variables: if this version needs new or updated environment variables or secrets, NEVER put real secrets in .env or source files. " +
+            "Instead, put a file named vars.txt at the top level of the project folder with KEY=VALUE lines (optional prefixes: secret:KEY=VALUE, var:KEY=VALUE, vercel:KEY=VALUE, render:KEY=VALUE, or [secret]/[var]/[vercel]/[render] headers; plain KEY=VALUE routes automatically to $where). " +
+            "App Hub reads vars.txt, applies the variables to the right target after pushing, and NEVER commits vars.txt to GitHub."
+    }
+
     /** v74: the zip part of a delivery rule: the whole project, or only what changed. */
     fun zipRule(base: String, next: String, partial: Boolean) =
         if (partial) "zip ONLY the files you created or changed (full paths from the project root, no unchanged files) as ${base}_$next.zip with a top-level folder ${base}_$next/."
@@ -74,7 +86,7 @@ object Prompts {
             "Before coding: ask me up to 3 short questions if anything is unclear, then show a short plan and wait for my OK.\n\n" +
             (if (site) "$PREVIEW\n\n" else "") +
             "Delivery: zip the whole project as ${base}_v1.zip with a top-level folder ${base}_v1/. Version v1. " +
-            "On every later change always bump the version, even for a string-only change. After the zip, list every file you created (path + one short note). ${whatsNewRule("v1")}"
+            "On every later change always bump the version, even for a string-only change. After the zip, list every file you created (path + one short note). ${whatsNewRule("v1")}${varsRule(kind)}"
     }
 
     /** v65: tasks of the per-app prompt page: the project tasks plus Adopt (before Other). */
@@ -89,7 +101,7 @@ object Prompts {
             "and publishes it as a release asset.\n\n" +
             PREVIEW + "\n\n" +
             "Delivery: zip the whole project as ${base}_v1.zip with a top-level folder ${base}_v1/. Version v1 (versionCode 1). " +
-            "On every later change always bump the version, even for a string-only change. ${whatsNewRule("v1")}"
+            "On every later change always bump the version, even for a string-only change. ${whatsNewRule("v1")}${varsRule(ProjectType.APP)}"
     }
 
     /** v49: sent to Claude together with the project, so an existing project works with App Hub (workflow, version, secrets, delivery). */
@@ -116,10 +128,10 @@ object Prompts {
         if (p.kind != ProjectType.APP) return "\n\nDelivery rules: ${zipRule(base, next, partial)} " +
             "Always bump the version to $next (in package.json if there is one, and where it is shown: " +
             "${if (p.kind == ProjectType.WEBSITE) "the site footer" else "the /health response"}), even for a string-only change. " +
-            "After the zip, list every file you created or changed (path + one short note). ${whatsNewRule(next)} $PREVIEW${partialRule(partial)}"
+            "After the zip, list every file you created or changed (path + one short note). ${whatsNewRule(next)}${varsRule(p.kind)} $PREVIEW${partialRule(partial)}"
         return "\n\nDelivery rules: ${zipRule(base, next, partial)} " +
             "Always bump the version to $next (versionCode and versionName), even for a string-only change. " +
-            "After the zip, list every file you created or changed (path + one short note). ${whatsNewRule(next)} $PREVIEW${partialRule(partial)}"
+            "After the zip, list every file you created or changed (path + one short note). ${whatsNewRule(next)}${varsRule(p.kind)} $PREVIEW${partialRule(partial)}"
     }
 
     /** What the text box under step 4 asks for, per task. */

@@ -321,17 +321,66 @@ class GitHub(private val prefs: Prefs) {
         return when { c == 0 -> "no network"; c == 401 -> "GitHub session expired. Log in again in Accounts"; msg.isNotBlank() -> msg; else -> "HTTP $c" }
     }
 
-    /** Starts the deploy workflow by hand (the one the Website zip ships). */
-    suspend fun dispatchDeploy(repo: String) =
-        send("POST", "/repos/$repo/actions/workflows/deploy.yml/dispatches", JSONObject().put("ref", "main")).first == 204
+    private val branchCache = mutableMapOf<String, String>()
+
+    /** v93: cached default branch of a repo (falls back to "main"). */
+    suspend fun defaultBranch(repo: String): String {
+        branchCache[repo]?.let { return it }
+        val (c, b) = get("/repos/$repo")
+        val br = if (c == 200) runCatching { JSONObject(b).s("default_branch") }.getOrDefault("").ifBlank { "main" } else "main"
+        if (c == 200) branchCache[repo] = br
+        return br
+    }
+
+    /** v93: starts the Pages/deploy workflow on the repo's default branch (tries pages.yml first, then deploy.yml). */
+    suspend fun dispatchDeploy(repo: String): Boolean {
+        val ref = defaultBranch(repo)
+        if (send("POST", "/repos/$repo/actions/workflows/pages.yml/dispatches", JSONObject().put("ref", ref)).first == 204) return true
+        return send("POST", "/repos/$repo/actions/workflows/deploy.yml/dispatches", JSONObject().put("ref", ref)).first == 204
+    }
 
     // ---- builds ----
     /** v63: run a finished build again / stop a running one. */
     suspend fun rerun(repo: String, runId: Long) = send("POST", "/repos/$repo/actions/runs/$runId/rerun", JSONObject()).first in 200..299
     suspend fun cancel(repo: String, runId: Long) = send("POST", "/repos/$repo/actions/runs/$runId/cancel", JSONObject()).first in 200..299
 
-    suspend fun dispatch(repo: String) =
-        send("POST", "/repos/$repo/actions/workflows/build.yml/dispatches", JSONObject().put("ref", "main")).first == 204
+    suspend fun dispatch(repo: String): Boolean {
+        val ref = defaultBranch(repo)
+        return send("POST", "/repos/$repo/actions/workflows/build.yml/dispatches", JSONObject().put("ref", ref)).first == 204
+    }
+
+    /** v93: GitHub Actions repository variables (name -> value). null = could not be read. */
+    suspend fun variableList(repo: String): List<Pair<String, String>>? {
+        val (c, b) = get("/repos/$repo/actions/variables?per_page=100")
+        if (c != 200) return null
+        return runCatching {
+            JSONObject(b).getJSONArray("variables").let { a ->
+                (0 until a.length()).map { i -> a.getJSONObject(i).let { it.s("name") to it.s("value") } }
+            }.filter { it.first.isNotBlank() }
+        }.getOrNull()
+    }
+
+    /** v93: creates or updates a GitHub Actions repository variable. Returns "" or error reason. */
+    suspend fun setVariable(repo: String, name: String, value: String): String {
+        val body = JSONObject().put("name", name).put("value", value)
+        val (c1, b1) = send("PATCH", "/repos/$repo/actions/variables/$name", body)
+        if (c1 in 200..204) return ""
+        if (c1 == 404) {
+            val (c2, b2) = send("POST", "/repos/$repo/actions/variables", body)
+            return if (c2 in 200..204) "" else runCatching { JSONObject(b2).s("message") }.getOrDefault("").ifBlank { "HTTP $c2" }
+        }
+        return runCatching { JSONObject(b1).s("message") }.getOrDefault("").ifBlank { "HTTP $c1" }
+    }
+
+    suspend fun deleteVariable(repo: String, name: String): String {
+        val (c, b) = send("DELETE", "/repos/$repo/actions/variables/$name", JSONObject())
+        return if (c in 200..204) "" else runCatching { JSONObject(b).s("message") }.getOrDefault("").ifBlank { "HTTP $c" }
+    }
+
+    suspend fun deleteSecret(repo: String, name: String): String {
+        val (c, b) = send("DELETE", "/repos/$repo/actions/secrets/$name", JSONObject())
+        return if (c in 200..204) "" else runCatching { JSONObject(b).s("message") }.getOrDefault("").ifBlank { "HTTP $c" }
+    }
 
     /** v92: names of the Actions secrets of the repo (values are never readable). null = could not be read. */
     suspend fun secretNames(repo: String): List<String>? {
@@ -369,8 +418,10 @@ class GitHub(private val prefs: Prefs) {
     }
 
     /** v84: starts one workflow by hand. false = it has no manual trigger (workflow_dispatch) or GitHub refused. */
-    suspend fun startWorkflow(repo: String, id: Long) =
-        send("POST", "/repos/$repo/actions/workflows/$id/dispatches", JSONObject().put("ref", "main")).first == 204
+    suspend fun startWorkflow(repo: String, id: Long): Boolean {
+        val ref = defaultBranch(repo)
+        return send("POST", "/repos/$repo/actions/workflows/$id/dispatches", JSONObject().put("ref", ref)).first == 204
+    }
 
     private fun parseRuns(a: JSONArray): List<Run> = (0 until a.length()).map {
         val o = a.getJSONObject(it)
@@ -860,10 +911,17 @@ class GitHub(private val prefs: Prefs) {
 
     /** applicationId of the app, read from app/build.gradle(.kts) in the repo. "" when not found. */
     suspend fun packageOf(repo: String): String {
-        for (f in listOf("app/build.gradle.kts", "app/build.gradle")) {
+        for (f in listOf("app/build.gradle.kts", "app/build.gradle", "android/app/build.gradle.kts", "android/app/build.gradle")) {
             val (c, b) = get("/repos/$repo/contents/$f"); if (c != 200) continue
             val txt = runCatching { String(Base64.decode(JSONObject(b).optString("content").replace("\n", ""), Base64.DEFAULT)) }.getOrDefault("")
-            Regex("applicationId\\s*=?\\s*\"([^\"]+)\"").find(txt)?.let { return it.groupValues[1] }
+            Regex("applicationId\\s*=?\\s*[\"']([^\"']+)[\"']").find(txt)?.let { return it.groupValues[1] }
+        }
+        // v93: Expo / React Native app.json
+        val (c, b) = get("/repos/$repo/contents/app.json")
+        if (c == 200) {
+            val txt = runCatching { String(Base64.decode(JSONObject(b).optString("content").replace("\n", ""), Base64.DEFAULT)) }.getOrDefault("")
+            runCatching { JSONObject(txt).optJSONObject("expo")?.optJSONObject("android")?.optString("package").orEmpty() }
+                .getOrDefault("").takeIf { it.isNotBlank() }?.let { return it }
         }
         return ""
     }

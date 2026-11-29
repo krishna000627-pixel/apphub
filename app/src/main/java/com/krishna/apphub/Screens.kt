@@ -475,7 +475,11 @@ fun goDeploy(vm: HubVM, nav: NavHostController, p: Project) {
             }
             OutlinedTextField(stack, { stack = it }, label = { Text("Tech stack") }, singleLine = true, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
         }
-        Panel { NavRow(Icons.Default.AccountTree, Cyan, "Workflows", "Build, Pages, cleanup and their options") { nav.navigate("workflows/${p.id}") } }   // v90
+        Panel {
+            NavRow(Icons.Default.AccountTree, Cyan, "Workflows", "Build, Pages, cleanup and their options") { nav.navigate("workflows/${p.id}") }   // v90
+            RowLine()
+            NavRow(Icons.Default.VpnKey, Cyan, "Variables", "Secrets & env vars (GitHub, Vercel, Render)") { nav.navigate("env/${p.id}") }   // v93
+        }
         HostingPanels(vm, nav, p)   // v62: Repository, Hosting, GitHub Pages and Vercel panels live in HostingPage.kt
         Panel {
             SectionTitle(Icons.Default.Tag, "Version")
@@ -568,6 +572,7 @@ fun goDeploy(vm: HubVM, nav: NavHostController, p: Project) {
                 Mono("files   : ${pack.entries.size}  (skipped ${pack.skipped})")
                 Mono("size    : ${"%.1f".format(pack.bytes / 1048576.0)} MB")
                 if (pack.whatsNew.isNotBlank()) Mono("whatsnew: found, kept in the log (not pushed)", color = Green)
+                if (pack.vars.isNotEmpty()) Mono("vars    : ${pack.vars.size} found, applied after push (not pushed)", color = Cyan)
                 if (pack.partial) Mono("partial : yes, ${pack.deletes.size} delete line(s) (not pushed)", color = Cyan)
                 if (p != null && !vm.nameMatches(p, pack.name)) Text("⚠ This zip name doesn't match ${p.name}", color = Amber, fontSize = 12.sp)
                 if (pack.findings.isNotEmpty()) Text("⚠ ${pack.findings.size} possible secret(s) in this zip. You are asked before the push.", color = Amber, fontSize = 12.sp)
@@ -851,7 +856,11 @@ private fun openApp(ctx: android.content.Context, vm: HubVM, p: Project) {
     var confirmClear by remember { mutableStateOf(false) }
     // v27 feature 2: backup
     var warnExport by remember { mutableStateOf(false) }
-    val exportFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri -> if (uri != null) vm.exportBackup(ctx, uri) }
+    var exportPass by remember { mutableStateOf("") }
+    var importPass by remember { mutableStateOf("") }
+    val exportFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) { vm.exportBackup(ctx, uri, exportPass); exportPass = "" }
+    }
     val importFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) vm.readBackup(ctx, uri) }
     // v27 feature 3: notification permission, asked when the switch is turned on
     val askNotif = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -860,12 +869,21 @@ private fun openApp(ctx: android.content.Context, vm: HubVM, p: Project) {
         dPrimary("Clear", Red) { confirmClear = false; vm.clearApks() }, dCancel { confirmClear = false }), icon = Icons.Default.DeleteSweep, tone = Red) {
         DialogText("Deletes the saved latest and previous builds of every app (${fmtBytes(storage)}). You can download them again, but the Previous build option is gone.")
     }
-    if (warnExport) HubDialog("Export backup", { warnExport = false }, listOf(
-        dPrimary("Export", Amber) {
+    if (warnExport) HubDialog("Export backup", { warnExport = false; exportPass = "" }, listOf(
+        dPrimary(if (exportPass.isNotBlank()) "Export encrypted" else "Export", if (exportPass.isNotBlank()) Green else Amber) {
             warnExport = false
             exportFile.launch("apphub-backup-${java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.US).format(java.util.Date())}.json")
-        }, dCancel { warnExport = false }), icon = Icons.Default.Lock, tone = Amber) {
-        DialogText("The file holds your app list and the signing keystores with their passwords. Anyone who has it can sign apps as you. Keep it private and never share it.")
+        }, dCancel { warnExport = false; exportPass = "" }), icon = Icons.Default.Lock, tone = if (exportPass.isNotBlank()) Green else Amber) {
+        DialogText("Holds your apps, Vercel links, and signing keystores. Add a passphrase to encrypt with AES-256-GCM (recommended), or leave blank for plain JSON.")
+        OutlinedTextField(exportPass, { exportPass = it }, label = { Text("Passphrase (optional)") }, singleLine = true,
+            visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
+    }
+    if (vm.pendingEncBackup != null) HubDialog("Unlock backup", { vm.pendingEncBackup = null; importPass = "" }, listOf(
+        dPrimary("Unlock") { vm.unlockBackup(importPass); importPass = "" },
+        dCancel { vm.pendingEncBackup = null; importPass = "" }), icon = Icons.Default.Lock, tone = Cyan) {
+        DialogText("This backup is encrypted. Enter its passphrase to inspect and import.")
+        OutlinedTextField(importPass, { importPass = it }, label = { Text("Passphrase") }, singleLine = true,
+            visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
     }
     vm.pendingBackup?.let { d ->
         val (clash, keyClash) = vm.backupClashes(d)
@@ -1142,48 +1160,86 @@ fun fmtBytes(b: Long): String = if (b < 1_048_576L) "${b / 1024} KB" else "%.1f 
     }
 }
 
-/** v42: environment variables of a Vercel project. Names are listed, values are write-only and never stored in App Hub. */
+/** v93: unified variables & secrets manager for all project types (GitHub Secrets, GitHub Variables, Vercel, Render). */
 @Composable fun EnvScreen(vm: HubVM, nav: NavHostController, id: Long) {
-    val ps by vm.projects.collectAsState()
-    val p = projectOrHome(vm, nav, id)
+    val p = projectOrHome(vm, nav, id) ?: return
+    val targets = remember(p.id, vm.vercelRev, vm.renderServices.size) { vm.varTargetsFor(p) }
+    val defaultTarget = remember(p.id, targets) {
+        when {
+            p.kind != ProjectType.APP && "vercel" in targets -> "vercel"
+            p.kind != ProjectType.APP && "render" in targets -> "render"
+            else -> targets.firstOrNull() ?: "secret"
+        }
+    }
+    var target by remember(p.id) { mutableStateOf(defaultTarget) }
+    if (target !in targets && targets.isNotEmpty()) target = targets.first()
     var key by remember { mutableStateOf("") }
     var value by remember { mutableStateOf("") }
-    var del by remember { mutableStateOf<Vercel.Env?>(null) }
-    LaunchedEffect(id) { vm.envVars.clear(); vm.envMsg = ""; ps.firstOrNull { it.id == id }?.let { vm.loadEnv(it) } }
-    if (p == null) return
+    var showVal by remember { mutableStateOf(false) }
+    var del by remember { mutableStateOf<HubVM.HubVar?>(null) }
+
+    fun targetLabel(t: String) = when (t) {
+        "secret" -> "GH Secret"; "var" -> "GH Var"; "vercel" -> "Vercel"; "render" -> "Render"; else -> t
+    }
+    LaunchedEffect(p.id, target) { vm.hubVars.clear(); vm.envMsg = ""; vm.loadVars(p, target) }
+
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Header("Environment variables")
-        Text("${p.name} on Vercel. Values are encrypted by Vercel and never shown or kept in App Hub. A change applies from the next deployment.", fontSize = 12.sp, color = Muted)
+        Header("Variables", nav)
+        if (targets.size > 1) {
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                targets.forEach { t ->
+                    FilterChip(selected = target == t, onClick = { target = t }, label = { Text(targetLabel(t), fontSize = 12.sp) })
+                }
+            }
+        }
+        val hint = when (target) {
+            "secret" -> "GitHub Actions Secrets for ${p.repo}. Encrypted write-only; never readable back."
+            "var" -> "GitHub Actions Variables for ${p.repo}. Non-secret build/runtime config."
+            "vercel" -> "Vercel environment variables for ${p.name}. Encrypted; applies from the next deploy."
+            else -> "Render environment variables for ${p.name}. Applies from the next deploy."
+        }
+        Text(hint, fontSize = 12.sp, color = Muted)
         Panel {
-            Text("Add or replace", fontWeight = FontWeight.Bold)
-            OutlinedTextField(key, { key = it }, label = { Text("Name (for example DATABASE_URL)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(value, { value = it }, label = { Text("Value") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
-            Text("An existing name gets the new value.", fontSize = 11.sp, color = Muted)
+            Text("Add or replace (${targetLabel(target)})", fontWeight = FontWeight.Bold)
+            OutlinedTextField(key, { key = it }, label = { Text("Name (e.g. API_KEY)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value, { value = it }, label = { Text("Value") }, singleLine = true,
+                visualTransformation = if (target == "var" || showVal) VisualTransformation.None else PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
+            if (target != "var") {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
+                    HubSwitch(showVal, { showVal = it }); Text("  Show value", fontSize = 12.sp, color = Muted)
+                }
+            }
             if (vm.envMsg.isNotBlank()) Text(vm.envMsg, Modifier.padding(top = 4.dp), fontSize = 12.sp, color = Amber)
             Spacer(Modifier.height(8.dp))
-            BigButton(if (vm.envBusy) "Working…" else "Save variable", Icons.Default.Save) {
-                if (!vm.envBusy) vm.saveEnv(p, key, value) { key = ""; value = "" }
+            BigButton(if (vm.envBusy) "Working…" else "Save", Icons.Default.Save) {
+                if (!vm.envBusy) vm.saveVar(p, target, key, value) { key = ""; value = "" }
             }
         }
         Panel {
-            Text("On Vercel (${vm.envVars.size})", fontWeight = FontWeight.Bold)
-            if (vm.envVars.isEmpty()) Text("No variables yet.", fontSize = 12.sp, color = Muted)
-            vm.envVars.forEach { e ->
+            Text("${targetLabel(target)} (${vm.hubVars.size})", fontWeight = FontWeight.Bold)
+            if (vm.hubVars.isEmpty()) Text(if (vm.envBusy) "Loading…" else "None yet.", fontSize = 12.sp, color = Muted)
+            vm.hubVars.forEach { e ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Mono(e.key, color = Cyan)
-                        Mono(e.targets.joinToString(" • ").ifBlank { "-" }, color = Muted)
+                        val sub = if (e.value.isNotBlank() && target == "var") e.value.take(60) else e.meta
+                        if (sub.isNotBlank()) Mono(sub, color = Muted)
                     }
                     IconButton({ del = e }) { Icon(Icons.Default.Delete, "Delete ${e.key}", tint = Red) }
                 }
             }
         }
+        Panel {
+            Text("Push from zip (vars.txt)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            Text("Put vars.txt at the zip root with KEY=VALUE lines (optional prefixes: secret:, var:, vercel:, render:). App Hub applies them after pushing and never commits vars.txt to Git.", fontSize = 12.sp, color = Muted)
+        }
         Spacer(Modifier.height(12.dp))
     }
     del?.let { e ->
         HubDialog("Delete ${e.key}?", { del = null }, listOf(
-            dPrimary("Delete", Red) { del = null; vm.deleteEnv(p, e) }, dCancel { del = null }), icon = Icons.Default.Delete, tone = Red) {
-            DialogText("It is removed from Vercel for production, preview and development. Running deployments keep what they have until the next deployment.")
+            dPrimary("Delete", Red) { del = null; vm.deleteVar(p, e) }, dCancel { del = null }), icon = Icons.Default.Delete, tone = Red) {
+            DialogText("Removes ${e.key} from ${targetLabel(e.target)}. Running builds/deploys keep their current values until the next run.")
         }
     }
 }
