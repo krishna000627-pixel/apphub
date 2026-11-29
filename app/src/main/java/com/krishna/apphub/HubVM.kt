@@ -77,6 +77,10 @@ class HubVM(app: Application) : AndroidViewModel(app) {
     var openRoute by mutableStateOf<String?>(null)           // feature 3: screen to open after a notification tap
     var pendingBackup by mutableStateOf<Backup.Data?>(null)  // feature 2: a backup file waiting for the import confirmation
     var pendingEncBackup by mutableStateOf<String?>(null)    // v93: encrypted backup text waiting for passphrase
+    var beginnerMode by mutableStateOf(prefs.beginnerMode)   // v95: simplified UI for gifted/beginner users
+        private set
+    var giftBusy by mutableStateOf(false)
+    var giftMsg by mutableStateOf("")
 
     var zipPack by mutableStateOf<Zipper.Pack?>(null)
     var deploying by mutableStateOf(false)
@@ -2031,6 +2035,57 @@ class HubVM(app: Application) : AndroidViewModel(app) {
         }
     }
     fun syncWhatsNewNow(p: Project) = viewModelScope.launch { syncWhatsNew(p) }
+
+    /** v95: toggles Beginner Mode (never named setBeginnerMode to avoid JVM clash with var beginnerMode). */
+    fun changeBeginnerMode(on: Boolean) { prefs.beginnerMode = on; beginnerMode = on }
+
+    /** v95: decrypts a Gift Pass, verifies the included tokens, connects accounts, and optionally enables Beginner Mode. */
+    fun redeemGiftPass(raw: String, pin: String, onDone: () -> Unit) = viewModelScope.launch {
+        if (raw.isBlank()) { giftMsg = "Paste a Gift Pass code or pick a file"; return@launch }
+        if (pin.isBlank()) { giftMsg = "Enter the PIN"; return@launch }
+        val payload = GiftPass.parse(raw, pin.trim())
+        if (payload == null) { giftMsg = "Invalid Gift Pass or wrong PIN"; return@launch }
+        giftBusy = true; giftMsg = ""
+        val connected = ArrayList<String>()
+        try {
+            if (payload.ghToken.isNotBlank()) {
+                prefs.token = payload.ghToken; prefs.refreshToken = ""; prefs.tokenExpiry = 0L; gh.authLost = false
+                val u = gh.user()
+                if (u != null) {
+                    login = u; prefs.login = u; sessionExpired = false; connected.add("GitHub (@$u)")
+                } else {
+                    prefs.token = ""; giftMsg = "GitHub token was rejected"; return@launch
+                }
+            }
+            if (payload.vercelToken.isNotBlank()) {
+                val (vu, err) = vercel.verify(payload.vercelToken, payload.vercelTeam)
+                if (vu != null) {
+                    prefs.vercelToken = payload.vercelToken; prefs.vercelTeam = payload.vercelTeam
+                    prefs.vercelUser = vu; vercelUser = vu; connected.add("Vercel ($vu)")
+                } else {
+                    giftMsg = "Vercel token rejected: $err"
+                }
+            }
+            if (payload.renderKey.isNotBlank()) {
+                val (ru, _) = render.owner(payload.renderKey)
+                if (ru != null) {
+                    prefs.renderKey = payload.renderKey; prefs.renderUser = ru; renderUser = ru; connected.add("Render ($ru)")
+                }
+            }
+            if (payload.supabaseToken.isNotBlank()) {
+                prefs.supabaseToken = payload.supabaseToken; connected.add("Supabase")
+            }
+            if (connected.isEmpty()) {
+                if (giftMsg.isBlank()) giftMsg = "No valid accounts in this Gift Pass"
+                return@launch
+            }
+            changeBeginnerMode(payload.beginnerMode)
+            val from = if (payload.fromName.isNotBlank()) " from ${payload.fromName}" else ""
+            toast("Gift Pass active$from: ${connected.joinToString(", ")}")
+            onDone()
+            refreshAll()
+        } finally { giftBusy = false }
+    }
 
     /** v93: edits a logged what's new entry and updates the matching GitHub Release body if one exists. */
     fun editWhatsNew(p: Project, ver: String, text: String) = viewModelScope.launch {

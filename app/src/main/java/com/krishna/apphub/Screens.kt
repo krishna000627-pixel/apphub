@@ -228,6 +228,7 @@ fun goDeploy(vm: HubVM, nav: NavHostController, p: Project) {
             composable("settings/autowf") { AutoWorkflowsScreen(vm, nav) }   // v92
             composable("settings/storage") { StorageScreen(vm, nav) }   // v87
             composable("settings/theme") { ThemeScreen(vm, nav) }
+            composable("settings/gift") { GiftPassScreen(vm, nav) }   // v95
             composable("about") { AboutScreen(vm, nav) }
             composable("about/new") { AboutNewScreen(nav) }   // v68: About is a hub with sub pages, like a project
             composable("about/crash") { AboutCrashScreen(vm, nav) }
@@ -290,6 +291,18 @@ fun goDeploy(vm: HubVM, nav: NavHostController, p: Project) {
             }
         }
         if (!searching && focus == null) Column {   // v49: while searching only the header and the list stay
+        if (vm.login.isBlank() && !vm.sessionExpired) Panel(Modifier.padding(bottom = 6.dp), border = Green.copy(alpha = 0.6f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.CardGiftcard, null, tint = Green, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("Have a Gift Pass?", fontWeight = FontWeight.Bold, color = Green, fontSize = 13.sp)
+                    Text("Auto-connect tools in 10 seconds with a code + PIN.", fontSize = 11.sp, color = Muted)
+                }
+                Button({ nav.navigate("settings/gift") }, colors = ButtonDefaults.buttonColors(containerColor = Green, contentColor = onFill(Green)),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)) { Text("Redeem", fontSize = 12.sp) }
+            }
+        }
         if (vm.sessionExpired) Panel(Modifier.padding(bottom = 6.dp), border = Red.copy(alpha = 0.7f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
@@ -901,12 +914,24 @@ private fun openApp(ctx: android.content.Context, vm: HubVM, p: Project) {
 
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Header("Settings")
-        Panel {   // v74: Push type and Theme are sub pages now
-            NavRow(Icons.Default.CloudUpload, Cyan, "Push type", if (vm.prefs.pushMode == 1) "Git pack" else "API") { nav.navigate("settings/push") { launchSingleTop = true } }
+        Panel {   // v74/v95: Push type, Workflows, Storage, Theme & Gift Pass
+            NavRow(Icons.Default.CardGiftcard, Green, "Gift Pass", "Pre-connect tools with a code + PIN") { nav.navigate("settings/gift") { launchSingleTop = true } }   // v95
             RowLine()
-            NavRow(Icons.Default.AccountTree, Cyan, "Workflows", "What App Hub adds and updates by itself") { nav.navigate("settings/autowf") { launchSingleTop = true } }   // v92
-            RowLine()
-            NavRow(Icons.Default.Storage, Cyan, "Storage", "Private repo limit: clean GitHub artifacts") { nav.navigate("settings/storage") { launchSingleTop = true } }   // v87
+            Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Beginner Mode", fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                    Text("Simple labels & hides advanced dev settings", fontSize = 11.sp, color = Muted)
+                }
+                HubSwitch(vm.beginnerMode, { vm.changeBeginnerMode(it) })
+            }
+            if (!vm.beginnerMode) {
+                RowLine()
+                NavRow(Icons.Default.CloudUpload, Cyan, "Push type", if (vm.prefs.pushMode == 1) "Git pack" else "API") { nav.navigate("settings/push") { launchSingleTop = true } }
+                RowLine()
+                NavRow(Icons.Default.AccountTree, Cyan, "Workflows", "What App Hub adds and updates by itself") { nav.navigate("settings/autowf") { launchSingleTop = true } }   // v92
+                RowLine()
+                NavRow(Icons.Default.Storage, Cyan, "Storage", "Private repo limit: clean GitHub artifacts") { nav.navigate("settings/storage") { launchSingleTop = true } }   // v87
+            }
             RowLine()
             NavRow(Icons.Default.Palette, Cyan, "Theme", Themes.names.getOrElse(vm.themeMode) { "Dark" } + if (vm.accent > 0) " · " + Themes.accentNames[vm.accent] else "") { nav.navigate("settings/theme") { launchSingleTop = true } }
         }

@@ -294,6 +294,10 @@ class Prefs(ctx: Context) {
         get() = sp.getBoolean("pm_partial", false)
         set(v) { sp.edit().putBoolean("pm_partial", v).apply() }
 
+    var beginnerMode: Boolean           // v95: simplified UI for gifted/beginner users
+        get() = sp.getBoolean("beginner_mode", false)
+        set(v) { sp.edit().putBoolean("beginner_mode", v).apply() }
+
     var promptDeliver: Boolean          // Prompt Maker: Add zip name + version bump rules
         get() = sp.getBoolean("pm_deliver", true)
         set(v) { sp.edit().putBoolean("pm_deliver", v).apply() }

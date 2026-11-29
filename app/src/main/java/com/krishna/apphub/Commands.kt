@@ -92,16 +92,28 @@ object Prompts {
     /** v65: tasks of the per-app prompt page: the project tasks plus Adopt (before Other). */
     fun appTasks(kind: ProjectType): List<String> = tasksFor(kind).toMutableList().also { it.add(it.size - 1, "Adopt") }
 
+    /** v95: pinned known-good starter stack so free/lighter AI models don't hallucinate broken versions. */
+    private const val ANDROID_STARTER_STACK =
+        "Kotlin + Jetpack Compose (Material 3, compose-bom:2024.10.01) + Room 2.6.1 (KSP) + compileSdk 35 + targetSdk 35 + minSdk 26 + Java 17."
+
     fun buildPrompt(name: String, pitch: String): String {
         val base = name.filter { it.isLetterOrDigit() }.ifBlank { "NewApp" }
-        return "Build a new Android app called $name: $pitch\n\n" +
-            "Stack: Kotlin, Jetpack Compose (Material 3), Room for local data, minSdk 26. Clean dark UI with compact headers and no wasted padding.\n\n" +
-            "Before coding: ask me up to 3 short questions if anything is unclear, then show a short plan and wait for my OK.\n\n" +
-            "CI: add a GitHub Actions workflow that builds a signed release APK (secrets KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD) " +
-            "and publishes it as a release asset.\n\n" +
-            PREVIEW + "\n\n" +
-            "Delivery: zip the whole project as ${base}_v1.zip with a top-level folder ${base}_v1/. Version v1 (versionCode 1). " +
-            "On every later change always bump the version, even for a string-only change. ${whatsNewRule("v1")}${varsRule(ProjectType.APP)}"
+        return "Build a new Android app called **$name**: $pitch\n\n" +
+            "TECH STACK (use these exact compatible versions):\n" +
+            "- $ANDROID_STARTER_STACK\n" +
+            "- Clean dark UI, compact headers, no wasted padding, short button labels.\n\n" +
+            "WORKFLOW (follow in order):\n" +
+            "1. Ask me at most 3 short questions ONLY if something essential is unclear.\n" +
+            "2. Show a 5-bullet plain-English plan (screens + core features) and WAIT for my \"OK\" before writing code.\n" +
+            "3. $PREVIEW\n\n" +
+            "STRICT BUILD & DELIVERY RULES (do NOT skip any):\n" +
+            "1. Include `.github/workflows/build.yml` that builds a signed release APK on push to `main` using secrets `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD` and publishes a GitHub Release tagged `build-${'$'}{{ github.run_number }}`.\n" +
+            "2. Put plain literal `versionCode = 1` and `versionName = \"1.0.0\"` in `app/build.gradle.kts`, and include a launcher icon.\n" +
+            "3. NEVER put real API keys, `.env`, or keystores inside the code or zip.\n" +
+            "4. Zip the FULL project as `${base}_v1.zip` with top-level folder `${base}_v1/`. Do not paste full files into chat.\n" +
+            "5. ${whatsNewRule("v1")}\n" +
+            "6.${varsRule(ProjectType.APP)}\n" +
+            "7. After the zip, list created files (path + short note)."
     }
 
     /** v49: sent to Claude together with the project, so an existing project works with App Hub (workflow, version, secrets, delivery). */
@@ -125,13 +137,19 @@ object Prompts {
     fun delivery(p: Project, partial: Boolean = false): String {
         val next = Commands.bump(p.version)
         val base = Commands.fileBase(p)
-        if (p.kind != ProjectType.APP) return "\n\nDelivery rules: ${zipRule(base, next, partial)} " +
-            "Always bump the version to $next (in package.json if there is one, and where it is shown: " +
-            "${if (p.kind == ProjectType.WEBSITE) "the site footer" else "the /health response"}), even for a string-only change. " +
-            "After the zip, list every file you created or changed (path + one short note). ${whatsNewRule(next)}${varsRule(p.kind)} $PREVIEW${partialRule(partial)}"
-        return "\n\nDelivery rules: ${zipRule(base, next, partial)} " +
-            "Always bump the version to $next (versionCode and versionName), even for a string-only change. " +
-            "After the zip, list every file you created or changed (path + one short note). ${whatsNewRule(next)}${varsRule(p.kind)} $PREVIEW${partialRule(partial)}"
+        val verWhere = when (p.kind) {
+            ProjectType.APP -> "plain literal `versionCode` and `versionName` in `app/build.gradle(.kts)` (or `android/app/build.gradle(.kts)` + `pubspec.yaml` for Flutter)"
+            ProjectType.WEBSITE -> "`package.json` (if present) and the site footer"
+            ProjectType.SERVER -> "`package.json` (if present) and the `GET /health` JSON response"
+        }
+        return "\n\nSTRICT DELIVERY CHECKLIST (follow every rule):\n" +
+            "1. ZIP: ${zipRule(base, next, partial)} Do NOT paste whole files in chat.\n" +
+            "2. VERSION: Always bump to `$next` ($verWhere), even for a 1-line fix.\n" +
+            "3. WHATSNEW: ${whatsNewRule(next)}\n" +
+            "4. VARS:${varsRule(p.kind)}\n" +
+            "5. PREVIEW: $PREVIEW\n" +
+            (if (partial) "6. PARTIAL:${partialRule(true)}\n" else "") +
+            "${if (partial) "7" else "6"}. SUMMARY: After the zip, list every created or changed file (path + 1-line note)."
     }
 
     /** What the text box under step 4 asks for, per task. */
@@ -187,9 +205,9 @@ object Prompts {
         return when (task) {
             "Improve UI" -> "Improve the UI and UX of my Android project ${p.name} (${p.version}).\n\nFocus:\n${fill("<screens or problems to improve>")}\n\n" +
                 "Project stack: $stack.\n\nKeep the existing dark green/cyan style, reduce wasted padding. Before large visual changes: $PREVIEW $tail"
-            "Fix error" -> "Fix the following build error in my Android project ${p.name} (${p.version}).\n\nError:\n" +
-                "${error.ifBlank { "<paste error here>" }}\n\n" + (if (change.isBlank()) "" else "Extra notes:\n$change\n\n") + "Project stack: $stack.\n\nPlease analyze the error, explain the cause, " +
-                "and provide the exact code changes with updated files. $tail"
+            "Fix error" -> "Fix ONLY this build error in my Android project ${p.name} (${p.version}).\n\nERROR:\n" +
+                "${error.ifBlank { "<paste error here>" }}\n\n" + (if (change.isBlank()) "" else "EXTRA NOTES:\n$change\n\n") +
+                "STACK: $stack\n\nRULES:\n1. Explain the root cause in 2 lines.\n2. Fix ONLY what caused this error — do NOT delete features, redesign UI, or change applicationId.\n3. Check nearby imports and types so the build passes on the next CI run. $tail"
             "Bug" -> "Fix a bug in my Android project ${p.name} (${p.version}).\n\nBug:\n${fill("<what goes wrong, on which screen, steps to see it>")}\n\n" +
                 "Project stack: $stack.\n\nFirst find the root cause in the code and explain it in 2-3 lines; say what you could not verify because you cannot run the app. " +
                 "Fix only that cause, no unrelated changes or redesign. Check the nearby cases that use the same code (rotation, back button, empty data, no network) so the fix breaks nothing. " +
