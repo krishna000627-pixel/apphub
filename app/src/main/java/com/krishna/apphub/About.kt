@@ -18,6 +18,7 @@ import androidx.navigation.NavHostController
 /** v28: short release notes shown on the About page (newest first). */
 object ChangeLog {
     val list: List<Pair<String, List<String>>> = listOf(
+        "v96" to listOf("Build fix for v95: converted GiftPass.parse to block body."),
         "v95" to listOf("Gift Pass (Settings > Gift Pass): create an AES-256-GCM encrypted code or file with secondary GitHub/Vercel/Render tokens + PIN so a beginner can start coding in 10 seconds with zero account setup. Added Beginner Mode toggle and Prompt Maxing (structured numbered checklists, pinned starter Android stack, scoped fix-error rules, and short-chat tip so free AI models nail builds on the first try)."),
         "v94" to listOf("Build fix for v93: removed private vercelRev access in Variables screen and added missing VisualTransformation import."),
         "v93" to listOf("Unified Variables manager (GitHub Secrets, GitHub Variables, Vercel, Render) for all project types plus vars.txt zip push and updated AI prompts. Added Flutter & Expo/RN support across build.yml, package auto-detection, and zip checks. Fixed Pages dispatch (pages.yml) and default branch detection, memory-safe zip filtering, optional AES-256-GCM encrypted backups, and in-app release notes editing."),

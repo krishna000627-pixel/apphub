@@ -83,30 +83,32 @@ object GiftPass {
         PREFIX + Base64.encodeToString(createJson(p, pin).toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
 
     /** Accepts either an APPHUB-GIFT:... text code or the raw JSON file content. */
-    fun parse(raw: String, pin: String): Payload? = try {
-        val trimmed = raw.trim()
-        val jsonText = if (trimmed.startsWith(PREFIX, ignoreCase = true)) {
-            String(Base64.decode(trimmed.substring(PREFIX.length).trim(), Base64.DEFAULT), Charsets.UTF_8)
-        } else trimmed
-        val env = JSONObject(jsonText)
-        if (env.optString("type") != MAGIC || env.optString("enc") != "aes-256-gcm") return null
-        val salt = Base64.decode(env.getString("salt"), Base64.NO_WRAP)
-        val iv = Base64.decode(env.getString("iv"), Base64.NO_WRAP)
-        val ct = Base64.decode(env.getString("data"), Base64.NO_WRAP)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, deriveKey(pin, salt), GCMParameterSpec(128, iv))
-        val o = JSONObject(String(cipher.doFinal(ct), Charsets.UTF_8))
-        if (o.optString("type") != MAGIC) return null
-        Payload(
-            ghToken = o.optString("ghToken"),
-            vercelToken = o.optString("vercelToken"),
-            vercelTeam = o.optString("vercelTeam"),
-            renderKey = o.optString("renderKey"),
-            supabaseToken = o.optString("supabaseToken"),
-            beginnerMode = o.optBoolean("beginnerMode", true),
-            fromName = o.optString("fromName")
-        )
-    } catch (_: Exception) { null }
+    fun parse(raw: String, pin: String): Payload? {
+        return try {
+            val trimmed = raw.trim()
+            val jsonText = if (trimmed.startsWith(PREFIX, ignoreCase = true)) {
+                String(Base64.decode(trimmed.substring(PREFIX.length).trim(), Base64.DEFAULT), Charsets.UTF_8)
+            } else trimmed
+            val env = JSONObject(jsonText)
+            if (env.optString("type") != MAGIC || env.optString("enc") != "aes-256-gcm") return null
+            val salt = Base64.decode(env.getString("salt"), Base64.NO_WRAP)
+            val iv = Base64.decode(env.getString("iv"), Base64.NO_WRAP)
+            val ct = Base64.decode(env.getString("data"), Base64.NO_WRAP)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, deriveKey(pin, salt), GCMParameterSpec(128, iv))
+            val o = JSONObject(String(cipher.doFinal(ct), Charsets.UTF_8))
+            if (o.optString("type") != MAGIC) return null
+            Payload(
+                ghToken = o.optString("ghToken"),
+                vercelToken = o.optString("vercelToken"),
+                vercelTeam = o.optString("vercelTeam"),
+                renderKey = o.optString("renderKey"),
+                supabaseToken = o.optString("supabaseToken"),
+                beginnerMode = o.optBoolean("beginnerMode", true),
+                fromName = o.optString("fromName")
+            )
+        } catch (_: Exception) { null }
+    }
 }
 
 /** v95: Settings > Gift Pass. Redeem a Gift Pass to auto-connect tools, or create an encrypted one for a friend. */

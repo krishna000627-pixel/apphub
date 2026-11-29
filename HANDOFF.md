@@ -12,6 +12,10 @@ Android app (Kotlin, Compose, Room, OkHttp). Package com.krishna.apphub. Manages
 - v6: Add screen switch "New app from newest Name_v*.zip in Downloads" (HubVM.setupFromZip / Commands.setupFromZip): unzip to ~/Name, bootstrap scripts, setup.sh (repo, keys, push, build, install).
 - Not built yet: Files tab, background build notifications.
 
+## v96
+- Build fix for v95 (`GiftPass.kt`): converted `GiftPass.parse` from expression body (`= try`) to block body (`{ return try ... }`).
+- versionCode 96, versionName "96.0". Not compiled here: CI is the first build.
+
 ## v95
 - Gift Pass (`GiftPass.kt`, route `settings/gift`, `HubVM.redeemGiftPass`): AES-256-GCM encrypted `APPHUB-GIFT:...` code or `.json` file carrying secondary GitHub PAT, Vercel token/team, Render key, optional Supabase token, sender name, and `beginnerMode` flag. Dashboard shows a "Have a Gift Pass?" banner when logged out; redeeming verifies tokens, saves to encrypted `Prefs`, and opens straight into the app.
 - Beginner Mode (`Prefs.beginnerMode`, `HubVM.beginnerMode` / `changeBeginnerMode`): hides advanced Settings rows (Push type, Workflows, Storage) and uses simpler task labels in `PromptPages.kt`. Toggleable anytime in Settings so recipients can graduate to their own accounts later.
