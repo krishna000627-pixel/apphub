@@ -12,6 +12,10 @@ Android app (Kotlin, Compose, Room, OkHttp). Package com.krishna.apphub. Manages
 - v6: Add screen switch "New app from newest Name_v*.zip in Downloads" (HubVM.setupFromZip / Commands.setupFromZip): unzip to ~/Name, bootstrap scripts, setup.sh (repo, keys, push, build, install).
 - Not built yet: Files tab, background build notifications.
 
+## v94
+- Build fix for v93 (`Screens.kt`): removed direct access to private `HubVM.vercelRev` in `EnvScreen` (uses `vm.varTargetsFor(p)` directly) and added `import androidx.compose.ui.text.input.VisualTransformation`.
+- versionCode 94, versionName "94.0". Not compiled here: CI is the first build.
+
 ## v93
 - Unified Variable System (`Screens.kt` `EnvScreen`, `HubVM.kt`, `GitHub.kt`, `Render.kt`, `Zip.kt`, `Commands.kt`): Project > Settings > Variables is now available for all project types (`APP`, `WEBSITE`, `SERVER`) with target chips for GitHub Actions Secrets, GitHub Actions Variables, Vercel, and Render. Added `vars.txt` / `apphub.vars` zip support (parsed into `Pack.vars`, never pushed to Git, auto-routed by project type or explicit `secret:`/`var:`/`vercel:`/`render:` prefix/section and applied right after push). Updated `Prompts` (`varsRule`) so AI prompts document `vars.txt`.
 - Flutter & Expo/RN fixes: `assets/build.yml` (v93) now detects `flutter` (`pubspec.yaml` + `android/`), searches flavored APK directories recursively, and uses `actions/setup-java@v5`. `GitHub.packageOf` checks `android/app/build.gradle(.kts)` and `app.json` (`expo.android.package`). `PartialCheck` and `TypeCheck` support Flutter & Expo files.

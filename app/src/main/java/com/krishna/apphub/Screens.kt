@@ -1,6 +1,8 @@
 @file:OptIn(ExperimentalLayoutApi::class)
 package com.krishna.apphub
 
+import androidx.compose.ui.text.input.VisualTransformation
+
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
@@ -1163,7 +1165,7 @@ fun fmtBytes(b: Long): String = if (b < 1_048_576L) "${b / 1024} KB" else "%.1f 
 /** v93: unified variables & secrets manager for all project types (GitHub Secrets, GitHub Variables, Vercel, Render). */
 @Composable fun EnvScreen(vm: HubVM, nav: NavHostController, id: Long) {
     val p = projectOrHome(vm, nav, id) ?: return
-    val targets = remember(p.id, vm.vercelRev, vm.renderServices.size) { vm.varTargetsFor(p) }
+    val targets = vm.varTargetsFor(p)
     val defaultTarget = remember(p.id, targets) {
         when {
             p.kind != ProjectType.APP && "vercel" in targets -> "vercel"
