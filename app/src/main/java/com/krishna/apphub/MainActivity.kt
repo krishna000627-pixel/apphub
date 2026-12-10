@@ -28,13 +28,14 @@ class MainActivity : ComponentActivity() {
 
     private val askNotif = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
-    override fun onPause() { hub.inForeground = false; super.onPause() }
+    override fun onPause() { hub.inForeground = false; InstallResultReceiver.onInstallSuccess = null; super.onPause() }
 
     override fun onResume() {
         super.onResume()
         hub.inForeground = true
         hub.resumeLogin()
         hub.scanZips(this)
+        InstallResultReceiver.onInstallSuccess = { hub.checkInstalls() }
         hub.checkInstalls()
         hub.autoSync()
     }

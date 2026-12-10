@@ -969,6 +969,73 @@ class GitHub(private val prefs: Prefs) {
     }
 
     fun install(ctx: Context, f: File) {
+        val appCtx = ctx.applicationContext
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            if (!appCtx.packageManager.canRequestPackageInstalls()) {
+                installLegacy(ctx, f)
+                return
+            }
+            Thread {
+                val ok = runCatching { installWithSession(appCtx, f) }.isSuccess
+                if (!ok) {
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        installLegacy(appCtx, f)
+                    }
+                }
+            }.start()
+            return
+        }
+        installLegacy(ctx, f)
+    }
+
+    private fun installWithSession(ctx: Context, f: File) {
+        val pm = ctx.packageManager
+        val installer = pm.packageInstaller
+        val params = android.content.pm.PackageInstaller.SessionParams(
+            android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL,
+        ).apply {
+            setSize(f.length())
+            runCatching { pm.getPackageArchiveInfo(f.path, 0)?.packageName }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?.let { setAppPackageName(it) }
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                setRequireUserAction(
+                    android.content.pm.PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED,
+                )
+            }
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                setPackageSource(android.content.pm.PackageInstaller.PACKAGE_SOURCE_STORE)
+            }
+        }
+
+        val sessionId = installer.createSession(params)
+        var session: android.content.pm.PackageInstaller.Session? = null
+        try {
+            session = installer.openSession(sessionId)
+            session.openWrite("base.apk", 0, f.length()).use { out ->
+                f.inputStream().use { input -> input.copyTo(out, 65536) }
+                session.fsync(out)
+            }
+            val callbackIntent = Intent(ctx, InstallResultReceiver::class.java)
+                .putExtra(InstallResultReceiver.EXTRA_APK_NAME, f.nameWithoutExtension)
+            val flags = android.app.PendingIntent.FLAG_UPDATE_CURRENT or
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                    android.app.PendingIntent.FLAG_MUTABLE
+                } else {
+                    0
+                }
+            val pi = android.app.PendingIntent.getBroadcast(ctx, sessionId, callbackIntent, flags)
+            session.commit(pi.intentSender)
+        } catch (t: Throwable) {
+            runCatching { session?.abandon() }
+            throw t
+        } finally {
+            runCatching { session?.close() }
+        }
+    }
+
+    private fun installLegacy(ctx: Context, f: File) {
         val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", f)
         ctx.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK))
